@@ -25,12 +25,6 @@ jobs:
           ref: refs/pull/${{ github.event.pull_request.number }}/head
           persist-credentials: false
 
-      - name: Use ImageMagick from cache
-        uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: imagemagick
-          version: 8:6.9.12.98+dfsg1-5.2build2
-
       - name: Initialize validation report
         run: |
           REPORT_FILE="$RUNNER_TEMP/validation_report.txt"
@@ -122,6 +116,34 @@ jobs:
 
       - name: Check Thumbnail Dimensions
         if: steps.find-changed-mods.outputs.changed_mods_found == 'true'
+        env:
+          # Defined here, not as a file in the repository: this workflow checks
+          # out the pull request, so a script file could be changed by the PR.
+          JPEG_SIZE: |
+            import struct, sys
+            SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+            STANDALONE = {0x01, 0xD8, 0xD9} | set(range(0xD0, 0xD8))
+            data = open(sys.argv[1], "rb").read()
+            if data[:2] != b"\xff\xd8":
+                sys.exit(1)
+            i = 2
+            while i + 4 <= len(data):
+                if data[i] != 0xFF:
+                    sys.exit(1)
+                marker = data[i + 1]
+                if marker == 0xFF:
+                    i += 1
+                    continue
+                if marker in STANDALONE:
+                    i += 2
+                    continue
+                (length,) = struct.unpack(">H", data[i + 2:i + 4])
+                if marker in SOF and i + 9 <= len(data):
+                    height, width = struct.unpack(">HH", data[i + 5:i + 9])
+                    print(f"{width}x{height}")
+                    sys.exit(0)
+                i += 2 + length
+            sys.exit(1)
         run: |
           while read -r mod_path; do
             if [ -d "$mod_path" ]; then
@@ -144,11 +166,14 @@ jobs:
                   echo "- '$MOD_DIR': thumbnail.jpg must be a JPEG (found: $MIME_TYPE)" >> "$REPORT_FILE"
                 fi
 
-                DIMENSIONS=$(/usr/bin/identify-im6.q16 -format "%wx%h" "$THUMBNAIL")
+                # Width/height from the JPEG header; no ImageMagick needed.
+                DIMENSIONS=$(python3 -I -c "$JPEG_SIZE" "$THUMBNAIL") || DIMENSIONS=""
                 WIDTH=$(echo "$DIMENSIONS" | cut -dx -f1)
                 HEIGHT=$(echo "$DIMENSIONS" | cut -dx -f2)
 
-                if [ "$WIDTH" -gt 1920 ] || [ "$HEIGHT" -gt 1080 ]; then
+                if [ -z "$DIMENSIONS" ]; then
+                  echo "- '$MOD_DIR': could not read the size of thumbnail.jpg" >> "$WARNING_FILE"
+                elif [ "$WIDTH" -gt 1920 ] || [ "$HEIGHT" -gt 1080 ]; then
                   echo "- '$MOD_DIR': thumbnail.jpg exceeds 1920x1080 recommendation" >> "$WARNING_FILE"
                 fi
               fi
@@ -424,7 +449,14 @@ jobs:
       - name: Determine Validation Status
         id: status
         if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
         run: |
+          # A step that crashed leaves the report empty; never call that a pass.
+          if [ "$JOB_STATUS" != "success" ]; then
+            echo "- The validator itself stopped with an error before finishing (see the workflow log); the entry was not fully checked." >> "$REPORT_FILE"
+          fi
+
           if [ -s "$REPORT_FILE" ]; then
             echo "has_errors=true" >> "$GITHUB_OUTPUT"
           else
